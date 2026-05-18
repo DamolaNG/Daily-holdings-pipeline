@@ -1,0 +1,53 @@
+# Topic + partition layout for the daily holdings pipeline.
+#
+# Two design calls are encoded here:
+#
+#   1. Daily topic naming (`holdings.raw.YYYYMMDD`) bounds each day's
+#      processing window. A bad custodian file from yesterday can't
+#      smear into today's consumer lag, and we can drop a whole topic
+#      to reset a day without touching others. Retention is set to
+#      cover the longest plausible replay (T+3 close).
+#
+#   2. Partition key = "{fund_id}:{custodian_id}". Same fund+custodian
+#      always lands on the same partition, so any consumer-side join
+#      (positions vs. prior-day, lot-level vs. fund-level) stays local
+#      to one consumer and we never need a shuffle stage.
+#
+# 12 partitions @ ~2 M rows/day = ~167 k rows/partition. Comfortably
+# under what one Python consumer handles in a few minutes.
+
+defaults:
+  partitions: 12
+  replication_factor: 1            # local; production was 3
+  retention_ms: 259200000          # 72 h
+  key_strategy: "fund_id:custodian_id"
+  cleanup_policy: delete
+
+topics:
+  # Raw landings from custodian file drops + REST pulls.
+  - name_template: "holdings.raw.{business_date}"
+    purpose: "Raw rows after CSV/JSON parsing, before validation"
+    schema: "schemas/holdings_raw.json"
+
+  # Validated rows: schema + reference checks passed.
+  - name_template: "holdings.validated.{business_date}"
+    purpose: "Rows that passed validator; failures go to .dlq"
+
+  # Quarantine for rows that failed validation. Keyed the same so we
+  # can correlate failures back to a fund+custodian during triage.
+  - name_template: "holdings.raw.{business_date}.dlq"
+    purpose: "Validation failures with rejection_reason"
+    partitions: 3
+
+  # Enriched rows: dimension surrogate keys, FX-adjusted market value,
+  # corporate-action flags. Ready for the Snowflake sink.
+  - name_template: "holdings.enriched.{business_date}"
+    purpose: "Final rows for Snowflake load"
+
+  # Control plane: heartbeats from each custodian source so we can
+  # tell "we got zero rows because the file was empty" apart from
+  # "we got zero rows because the producer died".
+  - name_template: "holdings.control.{business_date}"
+    purpose: "Producer heartbeats + per-custodian row counts"
+    partitions: 1
+    key_strategy: "custodian_id"
